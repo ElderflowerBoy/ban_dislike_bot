@@ -17,10 +17,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v6
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
@@ -39,99 +39,75 @@ jobs:
       - name: Test with race detector
         run: go test -race ./...
 
+      - name: Check release activation
+        run: bash deploy/test-activate.sh
+
       - name: Build
         run: go build ./cmd/ban-dislike-bot
 
   deploy:
     name: Deploy to production VPS
     needs: quality
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+    runs-on: ${{ vars.VPS_GOARCH == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 15
     environment: production
     concurrency:
       group: production-vps
       cancel-in-progress: false
     env:
-      APP_DIR: /opt/ban-dislike-bot
       APP_NAME: ban-dislike-bot
       DEPLOY_KEY: ${{ secrets.VPS_SSH_KEY }}
       VPS_HOST: ${{ secrets.VPS_HOST }}
       VPS_HOST_KEY: ${{ secrets.VPS_HOST_KEY }}
       VPS_USER: ${{ secrets.VPS_USER }}
       TARGET_GOARCH: ${{ vars.VPS_GOARCH || 'amd64' }}
+      RELEASE_ID: ${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v6
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
-      - name: Build Linux binary
-        env:
-          CGO_ENABLED: "0"
-          GOOS: linux
-          GOARCH: ${{ env.TARGET_GOARCH }}
+      - name: Build Linux release
+        run: make build-linux GOARCH="$TARGET_GOARCH"
+
+      - name: Checksum release
         run: |
-          mkdir -p dist
-          go build -trimpath -ldflags="-s -w" -o dist/ban-dislike-bot ./cmd/ban-dislike-bot
           cd dist
-          sha256sum ban-dislike-bot > ban-dislike-bot.sha256
+          find . -type f -print0 | sort -z | xargs -0 sha256sum > ../SHA256SUMS
+          mv ../SHA256SUMS .
 
       - name: Configure SSH
         run: |
+          test -n "$DEPLOY_KEY" && test -n "$VPS_HOST" && test -n "$VPS_USER" && test -n "$VPS_HOST_KEY"
           install -m 700 -d "$RUNNER_TEMP/deploy-ssh"
           printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/deploy-ssh/id_ed25519"
           chmod 600 "$RUNNER_TEMP/deploy-ssh/id_ed25519"
           printf '%s\n' "$VPS_HOST_KEY" > "$RUNNER_TEMP/deploy-ssh/known_hosts"
           chmod 600 "$RUNNER_TEMP/deploy-ssh/known_hosts"
+          cat > "$RUNNER_TEMP/deploy-ssh/config" <<EOF
+          Host deploy
+            HostName $VPS_HOST
+            User $VPS_USER
+            IdentityFile $RUNNER_TEMP/deploy-ssh/id_ed25519
+            UserKnownHostsFile $RUNNER_TEMP/deploy-ssh/known_hosts
+            StrictHostKeyChecking yes
+            BatchMode yes
+            ConnectTimeout 15
+          EOF
 
       - name: Upload release
         run: |
-          ssh_opts=(
-            -i "$RUNNER_TEMP/deploy-ssh/id_ed25519"
-            -o UserKnownHostsFile="$RUNNER_TEMP/deploy-ssh/known_hosts"
-            -o StrictHostKeyChecking=yes
-          )
-          ssh "${ssh_opts[@]}" "$VPS_USER@$VPS_HOST" "mkdir -p '$APP_DIR'"
-          scp "${ssh_opts[@]}" dist/ban-dislike-bot "$VPS_USER@$VPS_HOST:$APP_DIR/$APP_NAME.new"
-          scp "${ssh_opts[@]}" dist/ban-dislike-bot.sha256 "$VPS_USER@$VPS_HOST:$APP_DIR/$APP_NAME.new.sha256"
+          release_dir="/opt/$APP_NAME/releases/$RELEASE_ID"
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy "mkdir -p '$release_dir'"
+          scp -F "$RUNNER_TEMP/deploy-ssh/config" -r dist/. "deploy:$release_dir/"
 
       - name: Activate release
         run: |
-          ssh_opts=(
-            -i "$RUNNER_TEMP/deploy-ssh/id_ed25519"
-            -o UserKnownHostsFile="$RUNNER_TEMP/deploy-ssh/known_hosts"
-            -o StrictHostKeyChecking=yes
-          )
-          ssh "${ssh_opts[@]}" "$VPS_USER@$VPS_HOST" 'bash -s' <<'REMOTE'
-          set -Eeuo pipefail
-          app_dir=/opt/ban-dislike-bot
-          app_name=ban-dislike-bot
-          cd "$app_dir"
-
-          expected_checksum="$(cut -d ' ' -f 1 "$app_name.new.sha256")"
-          printf '%s  %s\n' "$expected_checksum" "$app_name.new" | sha256sum --check --strict
-          chmod 755 "$app_name.new"
-
-          if [ -f "$app_name" ]; then
-            cp -a "$app_name" "$app_name.previous"
-          fi
-          mv -f "$app_name.new" "$app_name"
-          rm -f "$app_name.new.sha256"
-
-          sudo systemctl restart ban-dislike-bot
-          sleep 8
-          if ! systemctl is-active --quiet ban-dislike-bot; then
-            if [ -f "$app_name.previous" ]; then
-              mv -f "$app_name.previous" "$app_name"
-              sudo systemctl restart ban-dislike-bot
-            fi
-            systemctl status ban-dislike-bot --no-pager || true
-            exit 1
-          fi
-          systemctl status ban-dislike-bot --no-pager
-          REMOTE
+          ssh -F "$RUNNER_TEMP/deploy-ssh/config" deploy \
+            "bash -s -- '$APP_NAME' '$RELEASE_ID'" < deploy/activate.sh
