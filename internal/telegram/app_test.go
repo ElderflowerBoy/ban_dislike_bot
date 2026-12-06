@@ -5,24 +5,32 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ElderflowerBoy/ban_dislike_bot/internal/core"
+	"github.com/ElderflowerBoy/ban_dislike_bot/internal/moderation"
+	"github.com/ElderflowerBoy/ban_dislike_bot/internal/storage"
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 )
 
 type recordingHTTPClient struct {
-	request *http.Request
-	result  string
+	request   *http.Request
+	result    string
+	resultFor func(*http.Request) string
 }
 
 func (c *recordingHTTPClient) Do(request *http.Request) (*http.Response, error) {
 	c.request = request
 	result := c.result
+	if c.resultFor != nil {
+		result = c.resultFor(request)
+	}
 	if result == "" {
 		result = "{}"
 	}
@@ -30,6 +38,97 @@ func (c *recordingHTTPClient) Do(request *http.Request) (*http.Response, error) 
 		StatusCode: http.StatusOK,
 		Body:       io.NopCloser(bytes.NewBufferString(`{"ok":true,"result":` + result + `}`)),
 	}, nil
+}
+
+func TestSavedSpamSampleAutomatedDislike(t *testing.T) {
+	ctx := context.Background()
+	store, openErr := storage.Open(ctx, filepath.Join(t.TempDir(), "spam.sqlite"))
+	if openErr != nil {
+		t.Fatal(openErr)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	const chatID = int64(-100)
+	const phrase = "Проверенная спам-фраза"
+	if err := store.RecordSpamSample(ctx, core.SpamSample{ChatID: chatID, MessageID: 1, Content: phrase}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetEnabled(ctx, chatID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetEnabled(ctx, -101, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetThreshold(ctx, chatID, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &recordingHTTPClient{resultFor: func(request *http.Request) string {
+		if strings.HasSuffix(request.URL.Path, "/getChatMember") {
+			if request.FormValue("user_id") == "99" {
+				return `{"status":"administrator","user":{"id":99}}`
+			}
+			return `{"status":"member","user":{"id":42}}`
+		}
+		return "true"
+	}}
+	telegramBot, err := bot.New("123:test", bot.WithSkipGetMe(), bot.WithHTTPClient(time.Second, client))
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	app := &App{bot: telegramBot, store: store, logger: logger}
+	app.moderation = moderation.New(store, app, logger)
+	message := &models.Message{
+		ID: 2, Chat: models.Chat{ID: chatID, Type: models.ChatTypeSupergroup},
+		From: &models.User{ID: 42}, Caption: " " + phrase + "\n",
+	}
+
+	app.handleMessage(ctx, message)
+	if client.request == nil || !strings.HasSuffix(client.request.URL.Path, "/setMessageReaction") ||
+		!strings.Contains(client.request.FormValue("reaction"), "👎") {
+		t.Fatal("bot did not react to a saved sample with the classifier disabled")
+	}
+	app.handleMessage(ctx, message)
+	jobs, err := store.DueJobs(ctx, 10)
+	if err != nil || len(jobs) != 0 {
+		t.Fatalf("automated vote alone queued moderation: jobs=%v err=%v", jobs, err)
+	}
+	vote, err := store.ApplyReaction(ctx, core.ReactionChange{ChatID: chatID, MessageID: message.ID, ActorID: 43, Delta: 1})
+	if err != nil || vote.Count != 2 || !vote.Queued {
+		t.Fatalf("automated vote should count exactly once: vote=%+v err=%v", vote, err)
+	}
+
+	message.ID++
+	message.Caption = "Цитата: " + phrase
+	client.request = nil
+	app.handleMessage(ctx, message)
+	if client.request != nil {
+		t.Fatal("a partial match was flagged")
+	}
+	message.ID++
+	message.Caption = phrase
+	message.Chat.ID = -101
+	app.handleMessage(ctx, message)
+	if client.request != nil {
+		t.Fatal("a sample from another chat was flagged")
+	}
+	message.ID++
+	message.Chat.ID = chatID
+	message.From = &models.User{ID: 99}
+	app.handleMessage(ctx, message)
+	if client.request == nil || !strings.HasSuffix(client.request.URL.Path, "/getChatMember") {
+		t.Fatal("an administrator's message was flagged")
+	}
+	if err := store.SetEnabled(ctx, chatID, false); err != nil {
+		t.Fatal(err)
+	}
+	message.ID++
+	message.From = &models.User{ID: 42}
+	client.request = nil
+	app.handleMessage(ctx, message)
+	if client.request != nil {
+		t.Fatal("a sample was flagged with automoderation disabled")
+	}
 }
 
 func TestNotifyBannedSendsEphemeralMessageToTriggeringVoter(t *testing.T) {

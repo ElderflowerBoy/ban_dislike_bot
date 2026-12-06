@@ -32,6 +32,10 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		}
 	}
 	s := &Store{db: db}
+	if err := s.backupBeforeCaptchaMigration(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("back up sqlite before captcha migration: %w", err)
+	}
 	if err := s.migrate(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -46,6 +50,7 @@ func (s *Store) migrate(ctx context.Context) error {
 CREATE TABLE IF NOT EXISTS chat_settings (
   chat_id INTEGER PRIMARY KEY,
   enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+  captcha_enabled INTEGER NOT NULL DEFAULT 0 CHECK (captcha_enabled IN (0, 1)),
   threshold INTEGER NOT NULL DEFAULT 10 CHECK (threshold BETWEEN 1 AND 1000),
   updated_at INTEGER NOT NULL
 );
@@ -107,6 +112,22 @@ CREATE TABLE IF NOT EXISTS moderation_jobs (
   PRIMARY KEY (chat_id, message_id)
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_due ON moderation_jobs(state, next_attempt_at);
+CREATE TABLE IF NOT EXISTS captchas (
+  chat_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  token TEXT NOT NULL UNIQUE,
+  join_update INTEGER NOT NULL,
+  joined_at INTEGER NOT NULL,
+  deadline INTEGER NOT NULL,
+  muted_until INTEGER NOT NULL,
+  left_operand INTEGER NOT NULL,
+  right_operand INTEGER NOT NULL,
+  message_id INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL,
+  next_action_at INTEGER NOT NULL,
+  PRIMARY KEY (chat_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_captchas_due ON captchas(next_action_at) WHERE state <> 'done';
 CREATE TABLE IF NOT EXISTS moderation_samples (
   chat_id INTEGER NOT NULL,
   message_id INTEGER NOT NULL,
@@ -114,6 +135,7 @@ CREATE TABLE IF NOT EXISTS moderation_samples (
   created_at INTEGER NOT NULL,
   PRIMARY KEY (chat_id, message_id)
 );
+CREATE INDEX IF NOT EXISTS idx_moderation_samples_content ON moderation_samples(chat_id, content);
 CREATE TABLE IF NOT EXISTS schema_migrations (
   name TEXT PRIMARY KEY,
   applied_at INTEGER NOT NULL
@@ -121,6 +143,9 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 `
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("migrate sqlite: %w", err)
+	}
+	if err := s.ensureColumn(ctx, "chat_settings", "captcha_enabled", "INTEGER NOT NULL DEFAULT 0 CHECK (captcha_enabled IN (0, 1))"); err != nil {
+		return err
 	}
 	if err := s.ensureColumn(ctx, "moderation_jobs", "protect_author", "INTEGER NOT NULL DEFAULT 0 CHECK (protect_author IN (0, 1))"); err != nil {
 		return err
@@ -266,16 +291,15 @@ func (s *Store) RecordMember(ctx context.Context, change core.MemberChange) erro
 }
 
 func (s *Store) Settings(ctx context.Context, chatID int64) (core.Settings, error) {
-	var enabled int
 	settings := core.Settings{ChatID: chatID}
-	err := s.db.QueryRowContext(ctx, `SELECT enabled, threshold FROM chat_settings WHERE chat_id = ?`, chatID).Scan(&enabled, &settings.Threshold)
+	err := s.db.QueryRowContext(ctx, `SELECT enabled, threshold, captcha_enabled FROM chat_settings WHERE chat_id = ?`, chatID).
+		Scan(&settings.Enabled, &settings.Threshold, &settings.CaptchaEnabled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return core.Settings{ChatID: chatID, Threshold: core.DefaultThreshold}, nil
 	}
 	if err != nil {
 		return core.Settings{}, fmt.Errorf("get settings: %w", err)
 	}
-	settings.Enabled = enabled != 0
 	return settings, nil
 }
 
@@ -438,6 +462,14 @@ func (s *Store) RecordSpamSample(ctx context.Context, sample core.SpamSample) er
 		return fmt.Errorf("record spam sample: %w", err)
 	}
 	return nil
+}
+
+func (s *Store) HasSpamSample(ctx context.Context, chatID int64, content string) (bool, error) {
+	var found bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM moderation_samples WHERE chat_id = ? AND content = ?
+	)`, chatID, content).Scan(&found)
+	return found, err
 }
 
 func (s *Store) SpamSamples(ctx context.Context) ([]core.SpamSample, error) {

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ElderflowerBoy/ban_dislike_bot/internal/core"
@@ -22,6 +23,12 @@ type Store interface {
 	SetEnabled(context.Context, int64, bool) error
 	SetThreshold(context.Context, int64, int) error
 	RecordMember(context.Context, core.MemberChange) error
+	HasSpamSample(context.Context, int64, string) (bool, error)
+	SetCaptchaEnabled(context.Context, int64, bool) error
+	AddCaptcha(context.Context, core.Captcha) (bool, error)
+	Captcha(context.Context, string) (core.Captcha, bool, error)
+	SaveCaptcha(context.Context, core.Captcha, int64) error
+	DueCaptchas(context.Context, int64, int) ([]string, error)
 	moderation.Store
 }
 
@@ -36,6 +43,7 @@ type App struct {
 	moderation *moderation.Service
 	spam       SpamDetector
 	logger     *slog.Logger
+	captchaMu  sync.Mutex
 }
 
 func New(token string, store Store, spamDetector SpamDetector, logger *slog.Logger) (*App, error) {
@@ -49,6 +57,7 @@ func New(token string, store Store, spamDetector SpamDetector, logger *slog.Logg
 			models.AllowedUpdateMessageReaction,
 			models.AllowedUpdateChatMember,
 			models.AllowedUpdateMyChatMember,
+			models.AllowedUpdateCallbackQuery,
 		}),
 		bot.WithErrorsHandler(func(err error) { logger.Error("telegram polling", "error", err) }),
 	)
@@ -61,11 +70,22 @@ func New(token string, store Store, spamDetector SpamDetector, logger *slog.Logg
 
 func (a *App) Start(ctx context.Context) {
 	go a.moderation.Run(ctx)
+	captchaCtx, cancelCaptchas := context.WithCancel(ctx)
+	captchasDone := make(chan struct{})
+	go func() {
+		defer close(captchasDone)
+		a.runCaptchas(captchaCtx)
+	}()
 	a.moderation.Wake()
 	a.bot.Start(ctx)
+	cancelCaptchas()
+	<-captchasDone
 }
 
 func (a *App) handleUpdate(ctx context.Context, _ *bot.Bot, update *models.Update) {
+	if update.CallbackQuery != nil {
+		a.handleCaptchaCallback(ctx, update.CallbackQuery)
+	}
 	if update.Message != nil {
 		a.handleMessage(ctx, update.Message)
 	}
@@ -97,6 +117,11 @@ func (a *App) handleUpdate(ctx context.Context, _ *bot.Bot, update *models.Updat
 			if err := a.store.RecordMember(ctx, member); err != nil {
 				a.logger.Error("record chat member", "chat_id", member.ChatID, "user_id", member.UserID, "error", err)
 			}
+			if update.ChatMember.Chat.Type == models.ChatTypeSupergroup &&
+				update.ChatMember.NewChatMember.Type == models.ChatMemberTypeMember &&
+				!member.IsBot && !member.JoinedAt.IsZero() {
+				a.handleCaptchaJoin(ctx, member, update.ID)
+			}
 		}
 	}
 	if update.MyChatMember != nil && isGroup(update.MyChatMember.Chat.Type) {
@@ -104,6 +129,12 @@ func (a *App) handleUpdate(ctx context.Context, _ *bot.Bot, update *models.Updat
 		if member.Type == models.ChatMemberTypeLeft || member.Type == models.ChatMemberTypeBanned {
 			if err := a.store.SetEnabled(ctx, update.MyChatMember.Chat.ID, false); err != nil {
 				a.logger.Error("disable removed bot", "chat_id", update.MyChatMember.Chat.ID, "error", err)
+			}
+			a.captchaMu.Lock()
+			err := a.store.SetCaptchaEnabled(ctx, update.MyChatMember.Chat.ID, false)
+			a.captchaMu.Unlock()
+			if err != nil {
+				a.logger.Error("disable captcha for removed bot", "chat_id", update.MyChatMember.Chat.ID, "error", err)
 			}
 		}
 	}
@@ -237,9 +268,6 @@ func (a *App) checkChannelSpam(ctx context.Context, message *models.Message) boo
 }
 
 func (a *App) checkSpam(ctx context.Context, message *models.Message) {
-	if a.spam == nil {
-		return
-	}
 	text := messageContent(message)
 	if text == "" {
 		return
@@ -254,9 +282,20 @@ func (a *App) checkSpam(ctx context.Context, message *models.Message) {
 		return
 	}
 
-	result := a.spam.Detect(text)
-	if !result.Spam {
+	savedSample, err := a.store.HasSpamSample(ctx, message.Chat.ID, text)
+	if err != nil {
+		a.logger.Error("check saved spam sample", "chat_id", message.Chat.ID, "message_id", message.ID, "error", err)
 		return
+	}
+	var result spam.Result
+	if !savedSample {
+		if a.spam == nil {
+			return
+		}
+		result = a.spam.Detect(text)
+		if !result.Spam {
+			return
+		}
 	}
 	admin, err := a.IsAdministrator(ctx, message.Chat.ID, message.From.ID)
 	if err != nil {
@@ -267,7 +306,7 @@ func (a *App) checkSpam(ctx context.Context, message *models.Message) {
 		return
 	}
 	if reactionErr := a.setDislike(ctx, message.Chat.ID, message.ID); reactionErr != nil {
-		a.logger.Error("mark spam message", "chat_id", message.Chat.ID, "message_id", message.ID, "user_id", message.From.ID, "spam_score", result.Score, "signals", result.Signals, "error", reactionErr)
+		a.logger.Error("mark spam message", "chat_id", message.Chat.ID, "message_id", message.ID, "user_id", message.From.ID, "saved_sample", savedSample, "spam_score", result.Score, "signals", result.Signals, "error", reactionErr)
 		return
 	}
 	change := core.ReactionChange{ChatID: message.Chat.ID, MessageID: message.ID, ActorID: a.bot.ID(), ActorIsBot: true, Automated: true, Delta: 1}
@@ -276,7 +315,7 @@ func (a *App) checkSpam(ctx context.Context, message *models.Message) {
 		a.logger.Error("count bot spam vote", "chat_id", message.Chat.ID, "message_id", message.ID, "error", err)
 		return
 	}
-	a.logger.Info("spam message marked", "chat_id", message.Chat.ID, "message_id", message.ID, "user_id", message.From.ID, "spam_score", result.Score, "signals", result.Signals, "dislikes", resultVote.Count)
+	a.logger.Info("spam message marked", "chat_id", message.Chat.ID, "message_id", message.ID, "user_id", message.From.ID, "saved_sample", savedSample, "spam_score", result.Score, "signals", result.Signals, "dislikes", resultVote.Count)
 }
 
 func messageContent(message *models.Message) string {
@@ -310,7 +349,7 @@ func (a *App) handleCommand(ctx context.Context, message *models.Message) {
 		a.send(ctx, message.Chat.ID, helpText)
 		return
 	}
-	if command != "status" && command != "enable" && command != "disable" && command != "set_threshold" {
+	if command != "status" && command != "enable" && command != "disable" && command != "set_threshold" && command != "captcha" {
 		return
 	}
 	if message.From == nil {
@@ -327,6 +366,8 @@ func (a *App) handleCommand(ctx context.Context, message *models.Message) {
 	}
 
 	switch command {
+	case "captcha":
+		a.commandCaptcha(ctx, message)
 	case "status":
 		a.commandStatus(ctx, message.Chat.ID)
 	case "enable":
@@ -384,7 +425,11 @@ func (a *App) commandStatus(ctx context.Context, chatID int64) {
 	if rightsErr != nil || !rights.Administrator || !rights.CanRestrict || !rights.CanDelete {
 		rightsText = "недостаточно"
 	}
-	a.send(ctx, chatID, fmt.Sprintf("Автомодерация: %s\nПорог: %d 👎\nПрава бота: %s", state, settings.Threshold, rightsText))
+	captcha := "выключена"
+	if settings.CaptchaEnabled {
+		captcha = "включена"
+	}
+	a.send(ctx, chatID, fmt.Sprintf("Автомодерация: %s\nПорог: %d 👎\nПрава бота: %s\nКапча для новичков: %s", state, settings.Threshold, rightsText, captcha))
 }
 
 func (a *App) storageError(ctx context.Context, chatID int64, err error) {
@@ -611,5 +656,7 @@ const helpText = `Бот блокирует автора сообщения, к�
 /set_threshold <1..1000> — изменить порог
 /enable — проверить права и включить автомодерацию
 /disable — выключить автомодерацию
+/captcha on — включить капчу для новичков в супергруппе
+/captcha off — выключить капчу и снять её ограничения
 
 Бот должен быть администратором с правами блокировки участников и удаления сообщений. Учитываются только сообщения, полученные ботом после его запуска.`

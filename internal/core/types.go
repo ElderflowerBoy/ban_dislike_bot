@@ -9,9 +9,34 @@ const (
 )
 
 type Settings struct {
-	ChatID    int64
-	Enabled   bool
-	Threshold int
+	ChatID         int64
+	Enabled        bool
+	Threshold      int
+	CaptchaEnabled bool
+}
+
+type CaptchaState string
+
+const (
+	CaptchaPending CaptchaState = "pending"
+	CaptchaSent    CaptchaState = "sent"
+	CaptchaFailed  CaptchaState = "failed"
+	CaptchaRelease CaptchaState = "release"
+	CaptchaDone    CaptchaState = "done"
+)
+
+type Captcha struct {
+	Token      string
+	ChatID     int64
+	UserID     int64
+	JoinUpdate int64
+	JoinedAt   int64
+	Deadline   int64
+	MutedUntil int64
+	Left       int
+	Right      int
+	MessageID  int
+	State      CaptchaState
 }
 
 type TrackedMessage struct {

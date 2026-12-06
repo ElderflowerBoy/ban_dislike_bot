@@ -3,7 +3,7 @@ module github.com/ElderflowerBoy/ban_dislike_bot
 go 1.26.0
 
 require (
-	github.com/go-telegram/bot v1.25.0
+	github.com/go-telegram/bot v1.31.1
 	github.com/hickeroar/gobayes/v3 v3.3.0
 	golang.org/x/text v0.34.0
 	modernc.org/sqlite v1.57.0

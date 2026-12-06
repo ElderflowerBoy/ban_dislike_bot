@@ -2,6 +2,8 @@ package storage
 
 import (
 	"context"
+	"database/sql"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -18,6 +20,55 @@ func openTestStore(t *testing.T) *Store {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	return store
+}
+
+func TestCaptchaMigrationSavesLegacyDatabase(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	legacy, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = legacy.Close() })
+	if _, createErr := legacy.ExecContext(ctx, `
+		PRAGMA journal_mode = WAL;
+		CREATE TABLE chat_settings (
+			chat_id INTEGER PRIMARY KEY, enabled INTEGER, threshold INTEGER, updated_at INTEGER
+		);
+		INSERT INTO chat_settings VALUES (-100, 1, 7, 0);
+	`); createErr != nil {
+		t.Fatal(createErr)
+	}
+	store, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	settings, err := store.Settings(ctx, -100)
+	if err != nil || !settings.Enabled || settings.Threshold != 7 || settings.CaptchaEnabled {
+		t.Fatalf("migrated settings = %+v, error = %v", settings, err)
+	}
+	backupPath := dbPath + ".pre-captcha.bak"
+	info, err := os.Stat(backupPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("backup permissions = %o", info.Mode().Perm())
+	}
+	backup, err := sql.Open("sqlite", "file:"+backupPath+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = backup.Close() })
+	var threshold int
+	if err := backup.QueryRowContext(ctx, "SELECT threshold FROM chat_settings WHERE chat_id=-100").Scan(&threshold); err != nil || threshold != 7 {
+		t.Fatalf("backup threshold = %d, error = %v", threshold, err)
+	}
+	var migrated bool
+	if err := backup.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM pragma_table_info('chat_settings') WHERE name='captcha_enabled')").Scan(&migrated); err != nil || migrated {
+		t.Fatalf("backup captured migrated schema = %v, error = %v", migrated, err)
+	}
 }
 
 func TestConcurrentThresholdCrossingQueuesSingleJob(t *testing.T) {
